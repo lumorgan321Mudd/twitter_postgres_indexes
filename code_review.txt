@@ -1,0 +1,1018 @@
+
+========== ./docker-compose.yml ==========
+
+version: '3.3'
+
+services:
+  pg_denormalized:
+    build: services/pg_denormalized
+    volumes:
+      - ./:/tmp/db
+      - $HOME/bigdata/pg_denormalized:/var/lib/postgresql/data
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=pass
+      - PGUSER=postgres
+    ports:
+      - 1140:5432
+
+  pg_normalized_batch:
+    build: services/pg_normalized_batch
+    volumes:
+      - ./:/tmp/db
+      - $HOME/bigdata/pg_normalized_batch:/var/lib/postgresql
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=pass
+      - PGUSER=postgres
+    ports:
+      - 1141:5432
+
+========== ./load_denormalized.sh ==========
+
+#!/bin/sh
+
+unzip -p "$1" | sed 's/\\u0000//g' | psql postgresql://postgres:pass@localhost:1140/ -c "COPY tweets_jsonb (data) FROM STDIN csv quote e'\x01' delimiter e'\x02';"
+
+========== ./load_tweets_batch.py ==========
+
+#!/usr/bin/python3
+
+# imports
+import psycopg2
+import sqlalchemy
+import os
+import datetime
+import zipfile
+import io
+import json
+
+################################################################################
+# helper functions
+################################################################################
+
+def remove_nulls(s):
+    r'''
+    Postgres doesn't support strings with the null character \x00 in them, but twitter does.
+    This helper function replaces the null characters with an escaped version so that they can be loaded into postgres.
+    Technically, this means the data in postgres won't be an exact match of the data in twitter,
+    and there is no way to get the original twitter data back from the data in postgres.
+
+    The null character is extremely rarely used in real world text (approx. 1 in 1 billion tweets),
+    and so this isn't too big of a deal.
+    A more correct implementation, however, would be to *escape* the null characters rather than remove them.
+    This isn't hard to do in python, but it is a bit of a pain to do with the JSON/COPY commands for the denormalized data.
+    Since our goal is for the normalized/denormalized versions of the data to match exactly,
+    we're not going to escape the strings for the normalized data.
+
+    >>> remove_nulls('\x00')
+    '\\x00'
+    >>> remove_nulls('hello\x00 world')
+    'hello\\x00 world'
+    '''
+    if s is None:
+        return None
+    else:
+        return s.replace('\x00','\\x00')
+
+
+def batch(iterable, n=1):
+    '''
+    Group an iterable into batches of size n.
+
+    >>> list(batch([1,2,3,4,5], 2))
+    [[1, 2], [3, 4], [5]]
+    >>> list(batch([1,2,3,4,5,6], 2))
+    [[1, 2], [3, 4], [5, 6]]
+    >>> list(batch([1,2,3,4,5], 3))
+    [[1, 2, 3], [4, 5]]
+    >>> list(batch([1,2,3,4,5,6], 3))
+    [[1, 2, 3], [4, 5, 6]]
+    '''
+    l = len(iterable)
+    for ndx in range(0, l, n):
+        yield iterable[ndx:min(ndx + n, l)]
+
+
+def _bulk_insert_sql(table, rows):
+    '''
+    This function generates the SQL for a bulk insert.
+    It is not intended to be called directly,
+    but is a helper for the bulk_insert function.
+    In particular, this function performs all of the work that doesn't require a database connection.
+    We have separated it out into its own function so that we can use doctests to ensure it works correctly.
+    In general, it is a good idea to separate the code that doesn't require a database connection from the code that does.
+
+    The output is a 2-tuple.
+    The first entry is the SQL text, and the second entry is the dictionary of bind parameters.
+
+    >>> _bulk_insert_sql('test', [{'message': 'hello world', 'id': 5}])
+    ('INSERT INTO test (message,id) VALUES (:message0,:id0) ON CONFLICT DO NOTHING', {'message0': 'hello world', 'id0': 5})
+
+    >>> _bulk_insert_sql('test', [{'message': 'hello world', 'id': 5}, {'message': 'goodbye world', 'id':6}])[0]
+    'INSERT INTO test (message,id) VALUES (:message0,:id0),(:message1,:id1) ON CONFLICT DO NOTHING'
+
+    >>> _bulk_insert_sql('test', [{'message': 'hello world', 'id': 5}, {'message': 'goodbye world', 'id':6}])[1]
+    {'message0': 'hello world', 'id0': 5, 'message1': 'goodbye world', 'id1': 6}
+
+    >>> _bulk_insert_sql('test', [{'message': 'hello world', 'id': 5}, {'id':6}])
+    Traceback (most recent call last):
+      ...
+    ValueError: All dictionaries must contain the same keys
+
+    >>> _bulk_insert_sql('test', [])
+    Traceback (most recent call last):
+      ...
+    ValueError: Must be at least one dictionary in the rows variable
+    '''
+    if not rows:
+        raise ValueError('Must be at least one dictionary in the rows variable')
+    else:
+        keys = set(rows[0].keys())
+        for row in rows:
+            if set(row.keys()) != keys:
+                raise ValueError('All dictionaries must contain the same keys')
+    sql = (f'''
+    INSERT INTO {table}
+        ('''
+        +
+        ','.join(keys)
+        +
+        ''')
+        VALUES
+        '''
+        +
+        ','.join([ '('+','.join([f':{key}{i}' for key in keys])+')' for i in range(len(rows))])
+        +
+        '''
+        ON CONFLICT DO NOTHING
+        '''
+        )
+
+
+    binds = { key+str(i):value for i,row in enumerate(rows) for key,value in row.items() }
+    return (' '.join(sql.split()), binds)
+
+
+def bulk_insert(connection, table, rows):
+    '''
+    Insert the data contained in the `rows` variable into the `table` relation.
+    The `rows` variable should be a list of dictionaries,
+    where each dictionary represents the data for an individual row.
+    The keys for each dictionary must be the same.
+    '''
+    if len(rows)==0:
+        return
+    sql, binds = _bulk_insert_sql(table, rows)
+    res = connection.execute(sqlalchemy.sql.text(sql), binds)
+
+
+################################################################################
+# main functions
+################################################################################
+
+
+def insert_tweets(connection, tweets, batch_size=1000):
+    '''
+    Efficiently inserts many tweets into the database.
+    The tweets iterator is chuncked into batches before insertion.
+
+    Args:
+        connection: a sqlalchemy connection to the postgresql db
+        input_tweets: a list of dictionaries representing the json tweet objects
+    '''
+    for i,tweet_batch in enumerate(batch(tweets, batch_size)):
+        print(datetime.datetime.now(),'insert_tweets i=',i)
+        _insert_tweets(connection, tweet_batch)
+
+
+def _insert_tweets(connection,input_tweets):
+    '''
+    Inserts a single batch of tweets into the database.
+
+    NOTE:
+    The Python convention is that functions beginning with an underscore  are internal helper functions.
+    They are not intended to be a stable interface,
+    and so should not be called directly by end users.
+    '''
+
+    # each of these lists will contain dictionaries that represent the rows to be inserted into the table;
+    # the function is divided up into two steps;
+    # in the first step, we loop over the input batch and construct the lists;
+    # in the second step, we actually insert the lists.
+    users = []
+    tweets = []
+    users_unhydrated_from_tweets = []
+    users_unhydrated_from_mentions = []
+    tweet_mentions = []
+    tweet_tags = []
+    tweet_media = []
+    tweet_urls = []
+
+    ######################################## 
+    # STEP 1: generate the lists
+    ######################################## 
+    for tweet in input_tweets:
+
+        ########################################
+        # insert into the users table
+        ########################################
+
+        users.append({
+            'id_users':tweet['user']['id'],
+            'created_at':tweet['user']['created_at'],
+            'updated_at':tweet['created_at'],
+            'screen_name':remove_nulls(tweet['user']['screen_name']),
+            'name':remove_nulls(tweet['user']['name']),
+            'location':remove_nulls(tweet['user']['location']),
+            'urls':tweet['user']['url'],
+            'description':remove_nulls(tweet['user']['description']),
+            'protected':tweet['user']['protected'],
+            'verified':tweet['user']['verified'],
+            'friends_count':tweet['user']['friends_count'],
+            'listed_count':tweet['user']['listed_count'],
+            'favourites_count':tweet['user']['favourites_count'],
+            'statuses_count':tweet['user']['statuses_count'],
+            'withheld_in_countries':tweet['user'].get('withheld_in_countries',None),
+            })
+
+        ########################################
+        # insert into the tweets table
+        ########################################
+
+        try:
+            geo_coords = tweet['geo']['coordinates']
+            geo_coords = str(tweet['geo']['coordinates'][0]) + ' ' + str(tweet['geo']['coordinates'][1])
+            geo_str = 'POINT'
+        except TypeError:
+            try:
+                geo_coords = '('
+                for i,poly in enumerate(tweet['place']['bounding_box']['coordinates']):
+                    if i>0:
+                        geo_coords+=','
+                    geo_coords+='('
+                    for j,point in enumerate(poly):
+                        geo_coords+= str(point[0]) + ' ' + str(point[1]) + ','
+                    geo_coords+= str(poly[0][0]) + ' ' + str(poly[0][1])
+                    geo_coords+=')'
+                geo_coords+=')'
+                geo_str = 'MULTIPOLYGON'
+            except KeyError:
+                if tweet['user']['geo_enabled']:
+                    geo_str = None
+                    geo_coords = None
+
+        try:
+            text = tweet['extended_tweet']['full_text']
+        except:
+            text = tweet['text']
+
+        try:
+            country_code = tweet['place']['country_code'].lower()
+        except TypeError:
+            country_code = None
+
+        if country_code == 'us':
+            state_code = tweet['place']['full_name'].split(',')[-1].strip().lower()
+            if len(state_code)>2:
+                state_code = None
+        else:
+            state_code = None
+
+        try:
+            place_name = tweet['place']['full_name']
+        except TypeError:
+            place_name = None
+
+        # NOTE:
+        # The tweets table has the following foreign key:
+        # > FOREIGN KEY (in_reply_to_user_id) REFERENCES users(id_users)
+        #
+        # This means that every "in_reply_to_user_id" field must reference a valid entry in the users table.
+        # If the id is not in the users table, then you'll need to add it in an "unhydrated" form.
+        if tweet.get('in_reply_to_user_id',None) is not None:
+            users_unhydrated_from_tweets.append({
+                'id_users':tweet['in_reply_to_user_id'],
+                'screen_name':tweet['in_reply_to_screen_name'],
+                })
+
+        # insert the tweet
+        tweets.append({
+            'id_tweets':tweet['id'],
+            'id_users':tweet['user']['id'],
+            'created_at':tweet['created_at'],
+            'in_reply_to_status_id':tweet.get('in_reply_to_status_id',None),
+            'in_reply_to_user_id':tweet.get('in_reply_to_user_id',None),
+            'quoted_status_id':tweet.get('quoted_status_id',None),
+            'geo_coords':geo_coords,
+            'geo_str':geo_str,
+            'retweet_count':tweet.get('retweet_count',None),
+            'quote_count':tweet.get('quote_count',None),
+            'favorite_count':tweet.get('favorite_count',None),
+            'withheld_copyright':tweet.get('withheld_copyright',None),
+            'withheld_in_countries':tweet.get('withheld_in_countries',None),
+            'place_name':place_name,
+            'country_code':country_code,
+            'state_code':state_code,
+            'lang':tweet.get('lang'),
+            'text':remove_nulls(text),
+            'source':remove_nulls(tweet.get('source',None)),
+            })
+
+        ########################################
+        # insert into the tweet_urls table
+        ########################################
+
+        try:
+            urls = tweet['extended_tweet']['entities']['urls']
+        except KeyError:
+            urls = tweet['entities']['urls']
+
+        for url in urls:
+            tweet_urls.append({
+                'id_tweets':tweet['id'],
+                'urls':url['expanded_url'],
+                })
+
+        ########################################
+        # insert into the tweet_mentions table
+        ########################################
+
+        try:
+            mentions = tweet['extended_tweet']['entities']['user_mentions']
+        except KeyError:
+            mentions = tweet['entities']['user_mentions']
+
+        for mention in mentions:
+            users_unhydrated_from_mentions.append({
+                'id_users':mention['id'],
+                'name':remove_nulls(mention['name']),
+                'screen_name':remove_nulls(mention['screen_name']),
+                })
+
+            tweet_mentions.append({
+                'id_tweets':tweet['id'],
+                'id_users':mention['id']
+                })
+
+        ########################################
+        # insert into the tweet_tags table
+        ########################################
+
+        try:
+            hashtags = tweet['extended_tweet']['entities']['hashtags'] 
+            cashtags = tweet['extended_tweet']['entities']['symbols'] 
+        except KeyError:
+            hashtags = tweet['entities']['hashtags']
+            cashtags = tweet['entities']['symbols']
+
+        tags = [ '#'+hashtag['text'] for hashtag in hashtags ] + [ '$'+cashtag['text'] for cashtag in cashtags ]
+
+        for tag in tags:
+            tweet_tags.append({
+                'id_tweets':tweet['id'],
+                'tag':remove_nulls(tag)
+                })
+
+        ########################################
+        # insert into the tweet_media table
+        ########################################
+
+        try:
+            media = tweet['extended_tweet']['extended_entities']['media']
+        except KeyError:
+            try:
+                media = tweet['extended_entities']['media']
+            except KeyError:
+                media = []
+
+        for medium in media:
+            tweet_media.append({
+                'id_tweets':tweet['id'],
+                'urls':medium['media_url'],
+                'type':medium['type']
+                })
+
+    ######################################## 
+    # STEP 2: perform the actual SQL inserts
+    ######################################## 
+    with connection.begin() as trans:
+
+        # use the bulk_insert function to insert most of the data
+        bulk_insert(connection, 'users', users)
+        bulk_insert(connection, 'users', users_unhydrated_from_tweets)
+        bulk_insert(connection, 'users', users_unhydrated_from_mentions)
+        bulk_insert(connection, 'tweet_mentions', tweet_mentions)
+        bulk_insert(connection, 'tweet_tags', tweet_tags)
+        bulk_insert(connection, 'tweet_media', tweet_media)
+        bulk_insert(connection, 'tweet_urls', tweet_urls)
+
+        # the tweets data cannot be inserted using the bulk_insert function because
+        # the geo column requires special SQL code to generate the column;
+        #
+        # NOTE:
+        # in general, it is a good idea to avoid designing tables that require special SQL on the insertion;
+        # it makes your python code much more complicated,
+        # and is also bad for performance;
+        # I'm doing it here just to help illustrate the problems
+        sql = sqlalchemy.sql.text('''
+        INSERT INTO tweets
+            (id_tweets,id_users,created_at,in_reply_to_status_id,in_reply_to_user_id,quoted_status_id,geo,retweet_count,quote_count,favorite_count,withheld_copyright,withheld_in_countries,place_name,country_code,state_code,lang,text,source)
+            VALUES
+            '''
+            +
+            ','.join([f"(:id_tweets{i},:id_users{i},:created_at{i},:in_reply_to_status_id{i},:in_reply_to_user_id{i},:quoted_status_id{i},ST_GeomFromText(:geo_str{i} || '(' || :geo_coords{i} || ')'), :retweet_count{i},:quote_count{i},:favorite_count{i},:withheld_copyright{i},:withheld_in_countries{i},:place_name{i},:country_code{i},:state_code{i},:lang{i},:text{i},:source{i})" for i in range(len(tweets))])
+            +
+            '''
+            ON CONFLICT DO NOTHING
+            '''
+            )
+        res = connection.execute(sql, { key+str(i):value for i,tweet in enumerate(tweets) for key,value in tweet.items() })
+
+
+if __name__ == '__main__':
+
+    # process command line args
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--db',required=True)
+    parser.add_argument('--inputs',nargs='+',required=True)
+    parser.add_argument('--batch_size',type=int,default=1000)
+    args = parser.parse_args()
+
+    # create database connection
+    engine = sqlalchemy.create_engine(args.db, connect_args={
+        'application_name': 'load_tweets.py --inputs '+' '.join(args.inputs),
+        })
+    connection = engine.connect()
+
+    # loop through file
+    # NOTE:
+    # we reverse sort the filenames because this results in fewer updates to the users table,
+    # which prevents excessive dead tuples and autovacuums
+    with connection.begin() as trans:
+        for filename in sorted(args.inputs, reverse=True):
+            with zipfile.ZipFile(filename, 'r') as archive: 
+                print(datetime.datetime.now(),filename)
+                for subfilename in sorted(archive.namelist(), reverse=True):
+                    with io.TextIOWrapper(archive.open(subfilename)) as f:
+                        tweets = []
+                        for i,line in enumerate(f):
+                            tweet = json.loads(line)
+                            tweets.append(tweet)
+                        insert_tweets(connection,tweets,args.batch_size)
+
+========== ./load_tweets_parallel.sh ==========
+
+#!/bin/sh
+
+files='/data/tweets/geoTwitter21-01-01.zip
+/data/tweets/geoTwitter21-01-02.zip
+/data/tweets/geoTwitter21-01-03.zip
+/data/tweets/geoTwitter21-01-04.zip
+/data/tweets/geoTwitter21-01-05.zip
+/data/tweets/geoTwitter21-01-06.zip
+/data/tweets/geoTwitter21-01-07.zip
+/data/tweets/geoTwitter21-01-08.zip
+/data/tweets/geoTwitter21-01-09.zip
+/data/tweets/geoTwitter21-01-10.zip'
+
+echo '================================================================================'
+echo 'load pg_denormalized'
+echo '================================================================================'
+
+# echo "$files" | time parallel ./load_denormalized.sh
+
+echo '================================================================================'
+echo 'load pg_normalized_batch'
+echo '================================================================================'
+
+echo "$files" | time parallel python3 -u load_tweets_batch.py \
+    --db=postgresql://postgres:pass@localhost:1141/postgres \
+    --inputs {}
+
+========== ./run_tests.sh ==========
+
+#!/bin/bash
+
+if [ -z "$1" ]; then
+    echo "ERROR: no arguments given to $0"
+    exit 1
+fi
+
+failed=false
+
+mkdir -p results
+
+for problem in $1/*; do
+    printf "$problem "
+    problem_id=$(basename ${problem%.sql})
+    result="results/$problem_id.out"
+    expected="expected/$problem_id.out"
+    psql < $problem > $result
+    DIFF=$(diff -B $expected $result)
+    if [ -z "$DIFF" ]; then
+        echo pass
+    else
+        echo fail
+        failed=true
+    fi
+done
+
+if [ "$failed" = "true" ]; then
+    exit 2
+fi
+
+
+========== ./services/pg_denormalized/Dockerfile ==========
+
+FROM postgres:13
+
+RUN apt-get update && apt-get install -y \
+    less \
+    make \
+    vim
+
+WORKDIR /tmp/db
+
+RUN mkdir /data && chown postgres /data
+
+# copy over the pagila database;
+# we rename the files so that they get executed in the correct order
+COPY schema.sql /docker-entrypoint-initdb.d/01.sql
+
+========== ./services/pg_denormalized/schema-indexes.sql ==========
+
+CREATE INDEX tweets_jsonb_search_idx
+ON tweets_jsonb USING gin (
+    (
+        COALESCE(
+            data->'extended_tweet'->'entities'->'hashtags',
+            data->'entities'->'hashtags',
+            '[]'::jsonb
+        )
+    ) jsonb_path_ops,
+    to_tsvector(
+        'english',
+        COALESCE(
+            data->'extended_tweet'->>'full_text',
+            data->>'text'
+        )
+    )
+);
+
+========== ./services/pg_denormalized/schema.sql ==========
+
+\set ON_ERROR_STOP on
+
+BEGIN;
+
+--------------------------------------------------------------------------------    
+-- data tables
+--------------------------------------------------------------------------------    
+
+CREATE TABLE tweets_jsonb (
+    data JSONB
+);
+
+--------------------------------------------------------------------------------    
+-- the views below represent normalized tables
+--------------------------------------------------------------------------------    
+
+CREATE VIEW tweets AS (
+    SELECT 
+        data->>'id' AS id_tweets, 
+        data->'user'->>'id' AS id_users,
+        (data->>'created_at') :: TIMESTAMPTZ AS created_at,
+        data->>'in_reply_to_status_id' AS in_reply_to_status_id,
+        data->>'in_reply_to_user_id' AS in_reply_to_user_id,
+        data->>'quoted_status_id' AS quoted_status_id,
+        'FIXME' AS geo_coords, -- these "FIXME" columns involve complex python processing; they could be implemented in pure SQL, but it'd be a pain
+        'FIXME' AS geo_string,
+        data->>'retweet_count' AS retweet_count,
+        data->>'quote_count' AS quote_count,
+        data->>'favorite_count' AS favorite_count,
+        data->>'withheld_copyright' AS withheld_copyright,
+        data->'withheld_in_countries' AS withheld_in_countries,
+        data->'place'->>'full_name' AS place_name,
+        lower(data->'place'->>'country_code') AS country_code,
+        'FIXME' AS state_code,
+        data->>'lang' AS lang,
+        COALESCE(data->'extended_tweet'->>'full_text',data->>'text') AS text,
+        data->>'source' AS source
+    FROM tweets_jsonb
+);
+
+CREATE VIEW tweet_mentions AS (
+    SELECT DISTINCT id_tweets, jsonb->>'id' AS id_users
+    FROM (
+        SELECT
+            data->>'id' AS id_tweets,
+            jsonb_array_elements(
+                COALESCE(data->'entities'->'user_mentions','[]') ||
+                COALESCE(data->'extended_tweet'->'entities'->'user_mentions','[]')
+            ) AS jsonb
+        FROM tweets_jsonb
+    ) t
+);
+
+
+CREATE VIEW tweet_tags AS (
+    SELECT DISTINCT id_tweets, '$' || (jsonb->>'text'::TEXT) AS tag
+    FROM (
+        SELECT
+            data->>'id' AS id_tweets,
+            jsonb_array_elements(
+                COALESCE(data->'entities'->'symbols','[]') ||
+                COALESCE(data->'extended_tweet'->'entities'->'symbols','[]')
+            ) AS jsonb
+        FROM tweets_jsonb
+    ) t
+    UNION ALL
+    SELECT DISTINCT id_tweets, '#' || (jsonb->>'text'::TEXT) AS tag
+    FROM (
+        SELECT
+            data->>'id' AS id_tweets,
+            jsonb_array_elements(
+                COALESCE(data->'entities'->'hashtags','[]') ||
+                COALESCE(data->'extended_tweet'->'entities'->'hashtags','[]')
+            ) AS jsonb
+        FROM tweets_jsonb
+    ) t
+);
+
+
+CREATE VIEW tweet_media AS (
+    SELECT DISTINCT
+        id_tweets,
+        jsonb->>'media_url' AS media_url,
+        jsonb->>'type' AS type
+    FROM (
+        SELECT
+            data->>'id' AS id_tweets,
+            jsonb_array_elements(
+                COALESCE(data->'extended_entities'->'media','[]') ||
+                COALESCE(data->'extended_tweet'->'extended_entities'->'media','[]')
+            ) AS jsonb
+        FROM tweets_jsonb
+    ) t
+);
+
+
+
+/*
+ * Precomputes the total number of occurrences for each hashtag
+ */
+CREATE VIEW tweet_tags_total AS (
+    SELECT 
+        row_number() over (order by count(*) desc) AS row,
+        tag, 
+        count(*) AS total
+    FROM tweet_tags
+    GROUP BY tag
+    ORDER BY total DESC
+);
+
+/*
+ * Precomputes the number of hashtags that co-occur with each other
+ */
+CREATE VIEW tweet_tags_cooccurrence AS (
+    SELECT 
+        t1.tag AS tag1,
+        t2.tag AS tag2,
+        count(*) AS total
+    FROM tweet_tags t1
+    INNER JOIN tweet_tags t2 ON t1.id_tweets = t2.id_tweets
+    GROUP BY t1.tag, t2.tag
+    ORDER BY total DESC
+);
+
+
+COMMIT;
+
+========== ./services/pg_normalized_batch/Dockerfile ==========
+
+FROM postgis/postgis
+
+RUN apt-get update && apt-get install -y \
+    less \
+    make \
+    vim
+
+WORKDIR /tmp/db
+
+RUN mkdir /data && chown postgres /data
+
+# copy over the pagila database;
+# we rename the files so that they get executed in the correct order
+COPY schema.sql /docker-entrypoint-initdb.d/01.sql
+
+========== ./services/pg_normalized_batch/schema-indexes.sql ==========
+
+CREATE INDEX tweet_tags_tag_idx
+ON tweet_tags USING btree (tag, id_tweets);
+
+CREATE INDEX tweet_tags_id_tweets_idx
+ON tweet_tags USING btree (id_tweets, tag);
+
+CREATE INDEX tweets_id_tweets_idx
+ON tweets USING btree (id_tweets, lang);
+
+CREATE INDEX tweets_text_gin_idx
+ON tweets USING gin (to_tsvector('english', text));
+
+========== ./services/pg_normalized_batch/schema.sql ==========
+
+CREATE EXTENSION postgis;
+
+\set ON_ERROR_STOP on
+
+BEGIN;
+
+/*
+ * Users may be partially hydrated with only a name/screen_name 
+ * if they are first encountered during a quote/reply/mention 
+ * inside of a tweet someone else's tweet.
+ */
+CREATE TABLE users (
+    id_users BIGINT,
+    created_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ,
+    urls TEXT,
+    friends_count INTEGER,
+    listed_count INTEGER,
+    favourites_count INTEGER,
+    statuses_count INTEGER,
+    protected BOOLEAN,
+    verified BOOLEAN,
+    screen_name TEXT,
+    name TEXT,
+    location TEXT,
+    description TEXT,
+    withheld_in_countries VARCHAR(2)[]
+);
+
+/*
+ * Tweets may be entered in hydrated or unhydrated form.
+ */
+CREATE TABLE tweets (
+    id_tweets BIGINT,
+    id_users BIGINT,
+    created_at TIMESTAMPTZ,
+    in_reply_to_status_id BIGINT,
+    in_reply_to_user_id BIGINT,
+    quoted_status_id BIGINT,
+    retweet_count SMALLINT,
+    favorite_count SMALLINT,
+    quote_count SMALLINT,
+    withheld_copyright BOOLEAN,
+    withheld_in_countries VARCHAR(2)[],
+    source TEXT,
+    text TEXT,
+    country_code VARCHAR(2),
+    state_code VARCHAR(2),
+    lang TEXT,
+    place_name TEXT,
+    geo geometry
+);
+
+CREATE TABLE tweet_urls (
+    id_tweets BIGINT,
+    urls TEXT
+);
+
+
+CREATE TABLE tweet_mentions (
+    id_tweets BIGINT,
+    id_users BIGINT
+);
+
+CREATE TABLE tweet_tags (
+    id_tweets BIGINT,
+    tag TEXT
+);
+COMMENT ON TABLE tweet_tags IS 'This table links both hashtags and cashtags';
+
+
+CREATE TABLE tweet_media (
+    id_tweets BIGINT,
+    urls TEXT,
+    type TEXT
+);
+
+/*
+ * Precomputes the total number of occurrences for each hashtag
+ */
+CREATE MATERIALIZED VIEW tweet_tags_total AS (
+    SELECT 
+        row_number() over (order by count(*) desc) AS row,
+        tag, 
+        count(*) AS total
+    FROM tweet_tags
+    GROUP BY tag
+    ORDER BY total DESC
+);
+
+/*
+ * Precomputes the number of hashtags that co-occur with each other
+ */
+CREATE MATERIALIZED VIEW tweet_tags_cooccurrence AS (
+    SELECT 
+        t1.tag AS tag1,
+        t2.tag AS tag2,
+        count(*) AS total
+    FROM tweet_tags t1
+    INNER JOIN tweet_tags t2 ON t1.id_tweets = t2.id_tweets
+    GROUP BY t1.tag, t2.tag
+    ORDER BY total DESC
+);
+
+COMMIT;
+
+========== ./sql.denormalized/01.sql ==========
+
+SELECT count(DISTINCT data->>'id')
+FROM tweets_jsonb
+WHERE COALESCE(
+    data->'extended_tweet'->'entities'->'hashtags',
+    data->'entities'->'hashtags',
+    '[]'::jsonb
+) @> '[{"text": "coronavirus"}]'::jsonb;
+
+========== ./sql.denormalized/02.sql ==========
+
+SELECT
+    tag,
+    count(*) AS count
+FROM (
+    SELECT DISTINCT
+        data->>'id' AS id_tweets,
+        '#' || (hashtag->>'text') AS tag
+    FROM tweets_jsonb
+    CROSS JOIN LATERAL jsonb_array_elements(
+        COALESCE(
+            data->'extended_tweet'->'entities'->'hashtags',
+            data->'entities'->'hashtags',
+            '[]'::jsonb
+        )
+    ) AS hashtag
+    WHERE COALESCE(
+        data->'extended_tweet'->'entities'->'hashtags',
+        data->'entities'->'hashtags',
+        '[]'::jsonb
+    ) @> '[{"text": "coronavirus"}]'::jsonb
+) t
+GROUP BY tag
+ORDER BY count DESC, tag
+LIMIT 1000;
+
+========== ./sql.denormalized/03.sql ==========
+
+SELECT
+    data->>'lang' AS lang,
+    count(DISTINCT data->>'id') AS count
+FROM tweets_jsonb
+WHERE COALESCE(
+    data->'extended_tweet'->'entities'->'hashtags',
+    data->'entities'->'hashtags',
+    '[]'::jsonb
+) @> '[{"text": "coronavirus"}]'::jsonb
+GROUP BY lang
+ORDER BY count DESC, lang;
+
+========== ./sql.denormalized/04.sql ==========
+
+SELECT count(*)
+FROM tweets_jsonb
+WHERE to_tsvector(
+    'english',
+    COALESCE(
+        data->'extended_tweet'->>'full_text',
+        data->>'text'
+    )
+) @@ to_tsquery('english', 'coronavirus')
+AND data->>'lang' = 'en';
+
+========== ./sql.denormalized/05.sql ==========
+
+SELECT
+    tag,
+    count(*) AS count
+FROM (
+    SELECT DISTINCT
+        data->>'id' AS id_tweets,
+        tag
+    FROM tweets_jsonb
+    CROSS JOIN LATERAL (
+        SELECT '#' || (hashtag->>'text') AS tag
+        FROM jsonb_array_elements(
+            COALESCE(
+                data->'extended_tweet'->'entities'->'hashtags',
+                data->'entities'->'hashtags',
+                '[]'::jsonb
+            )
+        ) AS hashtag
+
+        UNION ALL
+
+        SELECT '$' || (symbol->>'text') AS tag
+        FROM jsonb_array_elements(
+            COALESCE(
+                data->'extended_tweet'->'entities'->'symbols',
+                data->'entities'->'symbols',
+                '[]'::jsonb
+            )
+        ) AS symbol
+    ) AS tags
+    WHERE to_tsvector(
+        'english',
+        COALESCE(
+            data->'extended_tweet'->>'full_text',
+            data->>'text'
+        )
+    ) @@ to_tsquery('english', 'coronavirus')
+    AND data->>'lang' = 'en'
+) t
+GROUP BY tag
+ORDER BY count DESC, tag
+LIMIT 1000;
+
+========== ./sql.normalized_batch/01.sql ==========
+
+/*
+ * Count the number of tweets that use #coronavirus
+ */
+SELECT count(distinct id_tweets)
+FROM tweet_tags
+WHERE tag='#coronavirus';
+
+========== ./sql.normalized_batch/02.sql ==========
+
+/*
+ * Calculates the hashtags that are commonly used with the hashtag #coronavirus
+ */
+SELECT
+    tag,
+    count(*) as count
+FROM (
+    SELECT DISTINCT
+        id_tweets,
+        t2.tag
+    FROM tweet_tags t1
+    JOIN tweet_tags t2 USING (id_tweets)
+    WHERE t1.tag='#coronavirus'
+      AND t2.tag LIKE '#%'
+) t
+GROUP BY (1)
+ORDER BY count DESC,tag
+LIMIT 1000;
+
+========== ./sql.normalized_batch/03.sql ==========
+
+/*
+ * Calculates the languages that use the hashtag #coronavirus
+ */
+SELECT
+    lang,
+    count(DISTINCT id_tweets) as count
+FROM tweet_tags
+JOIN tweets USING (id_tweets)
+WHERE tag='#coronavirus'
+GROUP BY lang
+ORDER BY count DESC,lang;
+
+========== ./sql.normalized_batch/04.sql ==========
+
+/*
+ * Count the number of English tweets containing the word "coronavirus"
+ */
+SELECT
+    count(*)
+FROM tweets
+WHERE to_tsvector('english',text)@@to_tsquery('english','coronavirus')
+  AND lang='en'
+;
+
+========== ./sql.normalized_batch/05.sql ==========
+
+/*
+ * Calculates the hashtags that are commonly used for English tweets containing the word "coronavirus"
+ */
+SELECT
+    tag,
+    count(*) AS count
+FROM (
+    SELECT DISTINCT
+        id_tweets,
+        tag
+    FROM tweets
+    JOIN tweet_tags USING (id_tweets)
+    WHERE to_tsvector('english',text)@@to_tsquery('english','coronavirus')
+      AND lang='en'
+) t
+GROUP BY tag
+ORDER BY count DESC,tag
+LIMIT 1000
+;
+
+
