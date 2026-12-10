@@ -3,3 +3,6 @@
  2GB
 (1 row)
 
+psql:services/pg_denormalized/schema-indexes.sql:17: NOTICE:  word is too long to be indexed
+DETAIL:  Words longer than 2047 characters are ignored.
+CREATE INDEX
